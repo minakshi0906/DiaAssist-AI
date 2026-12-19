@@ -2,16 +2,13 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import Optional
-import io
-import re
-
-import pdfplumber
 import os
 from dotenv import load_dotenv
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 
 load_dotenv()
-genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
+client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 app = FastAPI(
     title="DiaAssist Clinical AI Backend",
     version="1.0.0",
@@ -36,14 +33,23 @@ class PatientAssessmentRequest(BaseModel):
     family_history: Optional[str] = "no"
     activity_level: Optional[str] = "moderate"
 
+
+class LabReportExtraction(BaseModel):
+    glucose: Optional[float] = Field(None, description="Fasting glucose normalized to mg/dL")
+    post_prandial_glucose: Optional[float] = Field(None, description="Post-prandial glucose normalized to mg/dL")
+    hba1c: Optional[float] = Field(None, description="HbA1c as a percentage")
+    bmi: Optional[float] = Field(None, description="Body mass index")
+    cholesterol: Optional[float] = Field(None, description="Total cholesterol as reported")
+    triglycerides: Optional[float] = Field(None, description="Triglycerides as reported")
+    creatinine: Optional[float] = Field(None, description="Creatinine as reported")
+    blood_pressure: Optional[str] = Field(None, description="Blood pressure, preserving systolic/diastolic values")
+    age: Optional[int] = Field(None, description="Age in whole years")
+
+
 @app.get("/")
 def health_check():
     return {"status": "online", "service": "DiaAssist Clinical API"}
 from pydantic import BaseModel
-import json
-import urllib.request
-import urllib.error
-
 
 from typing import List, Optional
 
@@ -58,9 +64,6 @@ class ChatRequest(BaseModel):
 
 @app.post("/api/chat")
 def chat_endpoint(request: ChatRequest):
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={api_key}"
-    
     patient_data = request.context if request.context else "No report data available yet."
 
     system_prompt = (
@@ -72,8 +75,6 @@ def chat_endpoint(request: ChatRequest):
         "4. Keep your response concise, complete your sentences fully, and do not ramble."
     )
     
-    full_prompt = f"System Instructions: {system_prompt}\n\nUser Message: {request.message}"
-    
     contents = []
     for past_message in request.history:
         contents.append({
@@ -82,32 +83,20 @@ def chat_endpoint(request: ChatRequest):
         })
     contents.append({
         "role": "user",
-        "parts": [{"text": full_prompt}]
+        "parts": [{"text": request.message}]
     })
-
-    payload = {
-        "contents": contents,
-        "generationConfig": {
-            "maxOutputTokens": 1000
-        }
-    }
     
     try:
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST"
+        result = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=system_prompt,
+                max_output_tokens=1000,
+            ),
         )
-        with urllib.request.urlopen(req, timeout=60) as res:
-            result = json.loads(res.read().decode("utf-8"))
-            reply_text = result["candidates"][0]["content"]["parts"][0]["text"]
-            return {"response": reply_text}
+        return {"response": result.text}
             
-    except urllib.error.HTTPError as e:
-        err_msg = e.read().decode("utf-8")
-        print(f"Chat HTTP Error {e.code}: {err_msg}")
-        raise HTTPException(status_code=500, detail=err_msg)
     except Exception as e:
         print(f"Chat API Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -186,29 +175,62 @@ def predict_diabetes_risk(data: PatientAssessmentRequest):
 
 @app.post("/api/upload-report")
 async def upload_report(file: UploadFile = File(...)):
+    max_file_size = 10 * 1024 * 1024
+    mime_types = {
+        ".pdf": "application/pdf",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+    }
+
+    file_bytes = await file.read(max_file_size + 1)
+    if len(file_bytes) > max_file_size:
+        raise HTTPException(status_code=413, detail="Report file must be 10 MB or smaller")
+
+    content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
+    supported_types = set(mime_types.values())
+    mime_type = content_type if content_type in supported_types else mime_types.get(
+        os.path.splitext(file.filename or "")[1].lower()
+    )
+    if mime_type is None:
+        raise HTTPException(
+            status_code=415,
+            detail="Report must be a PDF, JPG, JPEG, or PNG file",
+        )
+
+    prompt = (
+        "Extract the patient's lab and clinical values from this report. Recognize common "
+        "aliases, including Fasting Glucose/FBS/FBG, Postprandial/PPBS, HbA1c/Glycosylated "
+        "Hemoglobin, BMI, Cholesterol, Triglycerides, Creatinine, Blood Pressure, and Age. "
+        "Return glucose and post-prandial glucose as numeric mg/dL values (convert from "
+        "mmol/L when necessary), HbA1c as a numeric percentage, BMI and lab measurements "
+        "as numbers, and age as a whole number. Preserve blood pressure as systolic/diastolic "
+        "text. Do not infer or guess values: return null for every field not present."
+    )
+
     try:
-        pdf_bytes = io.BytesIO(await file.read())
-        with pdfplumber.open(pdf_bytes) as pdf:
-            text = "\n".join(page.extract_text() or "" for page in pdf.pages)
-
-        glucose_match = re.search(
-            r"\b(?:fasting\s+glucose|FBS)\b\s*(?:\([^)]*\))?\s*[:=\-]?\s*(\d+(?:\.\d+)?)",
-            text,
-            re.IGNORECASE,
+        result = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=[
+                prompt,
+                types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=LabReportExtraction,
+            ),
         )
-        hba1c_match = re.search(
-            r"\bHbA1c\b\s*(?:\([^)]*\))?\s*[:=\-]?\s*(\d+(?:\.\d+)?)",
-            text,
-            re.IGNORECASE,
-        )
-        if not glucose_match or not hba1c_match:
-            raise ValueError("Report must contain Fasting Glucose (or FBS) and HbA1c values")
-
-        return {
-            "extracted_data": {
-                "glucose": float(glucose_match.group(1)),
-                "hba1c": float(hba1c_match.group(1)),
-            }
-        }
+        if isinstance(result.parsed, LabReportExtraction):
+            extracted_data = result.parsed
+        elif isinstance(result.parsed, dict):
+            extracted_data = LabReportExtraction(**result.parsed)
+        else:
+            raise ValueError("Model did not return structured lab data")
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Unable to process report: {exc}") from exc
+        print(f"Report extraction error: {exc}")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to extract lab values from report",
+        ) from exc
+
+    return {"extracted_data": extracted_data.model_dump()}
