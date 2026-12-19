@@ -28,12 +28,11 @@ The React frontend runs at `http://localhost:5173` and sends assessment, report-
 
 ## Screenshots
 
-Screenshots will be added to the `screenshots/` folder when available:
-
-<!-- Add screenshots/dashboard.png and screenshots/diabot.png, then uncomment:
-![DiaAssist dashboard](screenshots/dashboard.png)
-![DiaBot assistant](screenshots/diabot.png)
--->
+| Dashboard | Lab report extraction |
+| --- | --- |
+| ![DiaAssist dashboard](screenshots/dashboard.png) | ![Lab report extraction](screenshots/repots.png) |
+| DiaBot assistant (view 1) | DiaBot assistant (view 2) |
+| ![DiaBot assistant view 1](screenshots/Diabot1.png) | ![DiaBot assistant view 2](screenshots/Diabot2.png) |
 
 ## Project structure
 
